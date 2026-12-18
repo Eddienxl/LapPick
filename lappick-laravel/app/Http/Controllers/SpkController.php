@@ -2,12 +2,14 @@
 
 namespace App\Http\Controllers;
 
+use App\Models\AhpRespondent;
 use App\Models\Criterion;
 use App\Models\DecisionHistory;
 use App\Models\Laptop;
 use App\Models\PresetProfile;
 use App\Services\AhpService;
 use App\Services\TopsisService;
+use Database\Seeders\AhpRespondentSeeder;
 use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -146,7 +148,15 @@ class SpkController extends Controller
         $brands = Laptop::query()->select('brand')->distinct()->orderBy('brand')->pluck('brand');
         $types = Laptop::query()->select('type_name')->distinct()->orderBy('type_name')->pluck('type_name');
 
-        $mode = (string) $request->input('mode', 'preset');
+        $mode = (string) $request->input('mode', 'group_ahp');
+        if (! in_array($mode, ['group_ahp', 'preset', 'saaty_scores', 'custom_matrix'], true)) {
+            $mode = 'group_ahp';
+        }
+        $aggMethod = (string) $request->input('agg_method', 'aip');
+        if (! in_array($aggMethod, ['aip', 'aij'], true)) {
+            $aggMethod = 'aip';
+        }
+
         $selectedSlug = (string) $request->input('preset_slug', 'student');
         if (! $presets->has($selectedSlug)) {
             $selectedSlug = 'student';
@@ -161,9 +171,25 @@ class SpkController extends Controller
             'office'  => [6, 5, 4, 6, 2, 8, 7, 6, 2],
         ];
         $saatyScores = (array) $request->input('saaty', $defaultSaatyScores[$selectedSlug] ?? [5, 5, 5, 5, 5, 5, 5, 5, 5]);
-        $pairwiseMatrix = $this->resolvePairwiseMatrix($request, $mode, $activePreset, $saatyScores);
 
-        $ahpResult = $this->ahpService->compute($pairwiseMatrix);
+        /** @var EloquentCollection<int, AhpRespondent> $personaRespondents */
+        $personaRespondents = AhpRespondent::query()
+            ->where('persona_slug', $selectedSlug)
+            ->orderBy('respondent_code')
+            ->get();
+
+        $respondentCounts = AhpRespondent::query()
+            ->selectRaw('persona_slug, count(*) as cnt')
+            ->groupBy('persona_slug')
+            ->pluck('cnt', 'persona_slug')
+            ->all();
+
+        $ahpStage = $this->resolveAhpStage($request, $mode, $aggMethod, $activePreset, $saatyScores, $personaRespondents);
+        $pairwiseMatrix = $ahpStage['pairwise_matrix'];
+        $ahpResult = $ahpStage['ahp_result'];
+        $groupAhp = $ahpStage['group_ahp'];
+        $ahpSourceLabel = $ahpStage['source_label'];
+
         $forceInconsistent = $request->boolean('force_inconsistent');
 
         $maxBudgetM = (float) $request->input('max_budget_m', 60);
@@ -189,7 +215,7 @@ class SpkController extends Controller
 
             if ($request->isMethod('post') || $request->boolean('save_history')) {
                 $this->recordDecisionHistory(
-                    $mode,
+                    $mode === 'group_ahp' ? "group_ahp_{$aggMethod}" : $mode,
                     $selectedSlug,
                     $pairwiseMatrix,
                     $ahpResult,
@@ -215,11 +241,16 @@ class SpkController extends Controller
             'brands',
             'types',
             'mode',
+            'aggMethod',
             'selectedSlug',
             'activePreset',
             'saatyScores',
             'pairwiseMatrix',
             'ahpResult',
+            'groupAhp',
+            'ahpSourceLabel',
+            'personaRespondents',
+            'respondentCounts',
             'forceInconsistent',
             'maxBudgetM',
             'filterBrand',
@@ -234,6 +265,221 @@ class SpkController extends Controller
             'radarData',
             'compareIds'
         ));
+    }
+
+    public function storeRespondent(Request $request): RedirectResponse
+    {
+        $validated = $request->validate([
+            'persona_slug' => ['required', 'in:student,gamer,creator,office'],
+            'label_id' => ['required', 'string', 'max:140'],
+            'context_id' => ['nullable', 'string', 'max:300'],
+            'scores' => ['required', 'array', 'size:9'],
+            'scores.*' => ['required', 'integer', 'min:1', 'max:9'],
+        ]);
+
+        $slug = (string) $validated['persona_slug'];
+        $prefixMap = ['student' => 'STU', 'gamer' => 'GAM', 'creator' => 'CRE', 'office' => 'OFF'];
+        $prefix = $prefixMap[$slug] ?? 'RSP';
+        $nextNum = AhpRespondent::query()->where('persona_slug', $slug)->count() + 1;
+        do {
+            $code = sprintf('%s-%02d', $prefix, $nextNum);
+            $nextNum++;
+        } while (AhpRespondent::query()->where('respondent_code', $code)->exists());
+
+        $scores = array_map('intval', array_values($validated['scores']));
+        $matrix = $this->ahpService->buildSaatyMatrixFromScores($scores);
+        $ahp = $this->ahpService->compute($matrix);
+
+        AhpRespondent::query()->create([
+            'persona_slug' => $slug,
+            'respondent_code' => $code,
+            'label_id' => trim((string) $validated['label_id']),
+            'label_en' => trim((string) $validated['label_id']),
+            'context_id' => trim((string) ($validated['context_id'] ?? '')),
+            'saaty_scores' => $scores,
+            'pairwise_matrix' => $matrix,
+            'weights' => $ahp['weights'],
+            'lambda_max' => $ahp['lambda_max'],
+            'ci' => $ahp['ci'],
+            'cr' => $ahp['cr'],
+            'is_consistent' => $ahp['is_consistent'],
+            'data_status' => 'user_input',
+        ]);
+
+        return redirect()
+            ->route('wizard', ['mode' => 'group_ahp', 'preset_slug' => $slug, 'agg_method' => $request->input('agg_method', 'aip')])
+            ->with('status', app()->getLocale() === 'id'
+                ? "Responden {$code} berhasil ditambahkan (CR = " . number_format((float) $ahp['cr'], 4) . ').'
+                : "Respondent {$code} added (CR = " . number_format((float) $ahp['cr'], 4) . ').');
+    }
+
+    public function destroyRespondent(Request $request, AhpRespondent $respondent): RedirectResponse
+    {
+        $slug = $respondent->persona_slug;
+        $count = AhpRespondent::query()->where('persona_slug', $slug)->count();
+        if ($count <= 1) {
+            return redirect()
+                ->route('wizard', ['mode' => 'group_ahp', 'preset_slug' => $slug])
+                ->with('status', app()->getLocale() === 'id'
+                    ? 'Minimal 1 responden harus tersisa pada setiap persona.'
+                    : 'At least 1 respondent must remain per persona.');
+        }
+
+        $code = $respondent->respondent_code;
+        $respondent->delete();
+
+        return redirect()
+            ->route('wizard', ['mode' => 'group_ahp', 'preset_slug' => $slug, 'agg_method' => $request->input('agg_method', 'aip')])
+            ->with('status', app()->getLocale() === 'id'
+                ? "Responden {$code} berhasil dihapus dan agregasi Group AHP diperbarui."
+                : "Respondent {$code} removed and Group AHP aggregation updated.");
+    }
+
+    public function importRespondentsCsv(Request $request): RedirectResponse
+    {
+        $request->validate([
+            'csv_file' => ['required', 'file', 'mimes:csv,txt', 'max:2048'],
+        ]);
+
+        $file = $request->file('csv_file');
+        $handle = fopen((string) $file->getRealPath(), 'r');
+        if ($handle === false) {
+            return back()->with('status', 'Gagal membaca file CSV.');
+        }
+
+        $header = fgetcsv($handle);
+        if (! is_array($header)) {
+            fclose($handle);
+            return back()->with('status', 'Header CSV tidak valid.');
+        }
+        $header = array_map(fn ($h) => strtolower(trim((string) preg_replace('/^\xEF\xBB\xBF/', '', (string) $h))), $header);
+
+        if ($request->boolean('replace_existing')) {
+            AhpRespondent::query()->delete();
+        }
+
+        $imported = 0;
+        $validSlugs = ['student', 'gamer', 'creator', 'office'];
+        while (($row = fgetcsv($handle)) !== false) {
+            if (count($row) < 12) {
+                continue;
+            }
+            $assoc = [];
+            foreach ($header as $idx => $col) {
+                $assoc[$col] = isset($row[$idx]) ? trim((string) $row[$idx]) : '';
+            }
+
+            $slug = strtolower((string) ($assoc['persona_slug'] ?? ''));
+            if (! in_array($slug, $validSlugs, true)) {
+                continue;
+            }
+
+            $scores = [];
+            $validScores = true;
+            foreach (AhpService::CRITERIA_CODES as $cCode) {
+                $val = (int) ($assoc[strtolower($cCode)] ?? 0);
+                if ($val < 1 || $val > 9) {
+                    $validScores = false;
+                    break;
+                }
+                $scores[] = $val;
+            }
+            if (! $validScores) {
+                continue;
+            }
+
+            $respCode = (string) ($assoc['respondent_id'] ?? '');
+            if ($respCode === '') {
+                $respCode = strtoupper(substr($slug, 0, 3)) . '-IMP-' . ($imported + 1);
+            }
+
+            $matrix = $this->ahpService->buildSaatyMatrixFromScores($scores);
+            $ahp = $this->ahpService->compute($matrix);
+
+            AhpRespondent::updateOrCreate(
+                ['respondent_code' => $respCode],
+                [
+                    'persona_slug' => $slug,
+                    'label_id' => (string) ($assoc['label_id'] ?: $respCode),
+                    'label_en' => (string) ($assoc['label_id'] ?: $respCode),
+                    'context_id' => (string) ($assoc['context_id'] ?? ''),
+                    'saaty_scores' => $scores,
+                    'pairwise_matrix' => $matrix,
+                    'weights' => $ahp['weights'],
+                    'lambda_max' => $ahp['lambda_max'],
+                    'ci' => $ahp['ci'],
+                    'cr' => $ahp['cr'],
+                    'is_consistent' => $ahp['is_consistent'],
+                    'data_status' => 'empirical_survey',
+                ]
+            );
+            $imported++;
+        }
+        fclose($handle);
+
+        return redirect()
+            ->route('wizard', ['mode' => 'group_ahp', 'preset_slug' => $request->input('preset_slug', 'student')])
+            ->with('status', app()->getLocale() === 'id'
+                ? "Berhasil mengimpor {$imported} data responden CSV dan menghitung ulang agregasi Group AHP (AIP & AIJ)."
+                : "Imported {$imported} CSV respondents and recalculated Group AHP (AIP & AIJ).");
+    }
+
+    public function resetRespondents(Request $request): RedirectResponse
+    {
+        AhpRespondent::query()->delete();
+        (new AhpRespondentSeeder())->run();
+
+        return redirect()
+            ->route('wizard', ['mode' => 'group_ahp', 'preset_slug' => $request->input('preset_slug', 'student')])
+            ->with('status', app()->getLocale() === 'id'
+                ? 'Dataset responden dikembalikan ke 40 sampel prototipe (12 Mahasiswa, 10 Gamer, 9 Kreator, 9 Kantoran).'
+                : 'Respondent dataset restored to 40 prototype samples (12 Student, 10 Gamer, 9 Creator, 9 Office).');
+    }
+
+    public function exportRespondentsCsv(Request $request): StreamedResponse
+    {
+        $slug = (string) $request->query('preset_slug', '');
+        $query = AhpRespondent::query()->orderBy('persona_slug')->orderBy('respondent_code');
+        if (in_array($slug, ['student', 'gamer', 'creator', 'office'], true)) {
+            $query->where('persona_slug', $slug);
+        }
+        $rows = $query->get();
+        $filename = 'lappick_group_ahp_respondents' . ($slug !== '' ? "_{$slug}" : '_all') . '.csv';
+
+        return response()->streamDownload(function () use ($rows) {
+            $out = fopen('php://output', 'w');
+            if ($out === false) {
+                return;
+            }
+            fwrite($out, "\xEF\xBB\xBF");
+            fputcsv($out, [
+                'persona_slug', 'respondent_id', 'label_id', 'context_id',
+                'C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7', 'C8', 'C9',
+                'w_C1', 'w_C2', 'w_C3', 'w_C4', 'w_C5', 'w_C6', 'w_C7', 'w_C8', 'w_C9',
+                'cr', 'is_consistent', 'data_status',
+            ]);
+            foreach ($rows as $r) {
+                $sc = $r->saaty_scores;
+                $w = $r->weights;
+                fputcsv($out, [
+                    $r->persona_slug,
+                    $r->respondent_code,
+                    $r->label_id,
+                    $r->context_id,
+                    $sc[0] ?? 5, $sc[1] ?? 5, $sc[2] ?? 5, $sc[3] ?? 5, $sc[4] ?? 5,
+                    $sc[5] ?? 5, $sc[6] ?? 5, $sc[7] ?? 5, $sc[8] ?? 5,
+                    round((float) ($w['C1'] ?? 0), 6), round((float) ($w['C2'] ?? 0), 6), round((float) ($w['C3'] ?? 0), 6),
+                    round((float) ($w['C4'] ?? 0), 6), round((float) ($w['C5'] ?? 0), 6), round((float) ($w['C6'] ?? 0), 6),
+                    round((float) ($w['C7'] ?? 0), 6), round((float) ($w['C8'] ?? 0), 6), round((float) ($w['C9'] ?? 0), 6),
+                    round((float) $r->cr, 6),
+                    $r->is_consistent ? 'true' : 'false',
+                    $r->data_status,
+                ]);
+            }
+            fclose($out);
+        }, $filename, [
+            'Content-Type' => 'text/csv; charset=UTF-8',
+        ]);
     }
 
     public function compare(Request $request): View
@@ -370,6 +616,88 @@ class SpkController extends Controller
         $criteria = Criterion::query()->orderBy('sort_order')->get();
 
         return $criteria;
+    }
+
+    /**
+     * Resolve Stage 1 AHP weights, CR metrics, and Group AHP aggregation (AIP / AIJ).
+     *
+     * @param  array<int|string, mixed>  $saatyScores
+     * @param  EloquentCollection<int, AhpRespondent>  $personaRespondents
+     * @return array<string, mixed>
+     */
+    private function resolveAhpStage(
+        Request $request,
+        string $mode,
+        string $aggMethod,
+        PresetProfile $activePreset,
+        array $saatyScores,
+        EloquentCollection $personaRespondents,
+    ): array {
+        if ($mode === 'group_ahp' && $personaRespondents->count() > 0) {
+            $matrices = [];
+            foreach ($personaRespondents as $resp) {
+                $matrices[] = $resp->pairwise_matrix;
+            }
+            $groupAhp = $this->ahpService->aggregateGroup($matrices);
+            $aijRes = $groupAhp['aij']['ahp_result'];
+            $k = (int) $groupAhp['used_respondents'];
+            $pName = $activePreset->localizedName();
+
+            if ($aggMethod === 'aij') {
+                $ahpResult = $aijRes;
+                $sourceLabel = app()->getLocale() === 'id'
+                    ? "Group AHP — AIJ Geometric Mean ({$k} Responden {$pName}, CR Grup = " . number_format((float) $aijRes['cr'], 4) . ')'
+                    : "Group AHP — AIJ Geometric Mean ({$k} {$pName} Respondents, Group CR = " . number_format((float) $aijRes['cr'], 4) . ')';
+            } else {
+                $ahpResult = [
+                    'n' => $groupAhp['n'],
+                    'weights_vec' => $groupAhp['aip']['weights_vec'],
+                    'weights' => $groupAhp['aip']['weights'],
+                    'col_sums' => $aijRes['col_sums'],
+                    'normalized_matrix' => $aijRes['normalized_matrix'],
+                    'Aw' => $aijRes['Aw'],
+                    'lambda_vec' => $aijRes['lambda_vec'],
+                    'lambda_max' => $aijRes['lambda_max'],
+                    'ci' => $aijRes['ci'],
+                    'ri' => $aijRes['ri'],
+                    'cr' => $groupAhp['aip']['mean_individual_cr'],
+                    'is_consistent' => $groupAhp['aip']['is_consistent'],
+                    'inconsistent_pairs' => $aijRes['inconsistent_pairs'],
+                ];
+                $sourceLabel = app()->getLocale() === 'id'
+                    ? "Group AHP — AIP Prioritas Individu ({$k} Responden {$pName}, Mean CR = " . number_format((float) $groupAhp['aip']['mean_individual_cr'], 4) . ')'
+                    : "Group AHP — AIP Individual Priorities ({$k} {$pName} Respondents, Mean CR = " . number_format((float) $groupAhp['aip']['mean_individual_cr'], 4) . ')';
+            }
+
+            return [
+                'pairwise_matrix' => $groupAhp['aij']['pairwise_matrix'],
+                'ahp_result' => $ahpResult,
+                'group_ahp' => $groupAhp,
+                'source_label' => $sourceLabel,
+            ];
+        }
+
+        $pairwiseMatrix = $this->resolvePairwiseMatrix($request, $mode, $activePreset, $saatyScores);
+        $ahpResult = $this->ahpService->compute($pairwiseMatrix);
+        $pName = $activePreset->localizedName();
+        $sourceLabel = match ($mode) {
+            'saaty_scores' => app()->getLocale() === 'id'
+                ? 'AHP Kustom — Skala Kepentingan Saaty (1–9)'
+                : 'Custom AHP — Saaty Importance Scale (1–9)',
+            'custom_matrix' => app()->getLocale() === 'id'
+                ? 'AHP Kustom — Matriks Perbandingan Berpasangan 9×9'
+                : 'Custom AHP — 9×9 Pairwise Comparison Matrix',
+            default => app()->getLocale() === 'id'
+                ? "AHP Preset Tunggal ({$pName}, CR = " . number_format((float) $ahpResult['cr'], 4) . ')'
+                : "Single AHP Preset ({$pName}, CR = " . number_format((float) $ahpResult['cr'], 4) . ')',
+        };
+
+        return [
+            'pairwise_matrix' => $pairwiseMatrix,
+            'ahp_result' => $ahpResult,
+            'group_ahp' => null,
+            'source_label' => $sourceLabel,
+        ];
     }
 
     /**
@@ -532,7 +860,7 @@ class SpkController extends Controller
 
         DecisionHistory::query()->create([
             'user_id' => Auth::id(),
-            'profile_slug' => $mode === 'preset' ? $selectedSlug : 'custom',
+            'profile_slug' => ($mode === 'preset' || str_starts_with($mode, 'group_ahp')) ? $selectedSlug : 'custom',
             'mode' => $mode,
             'pairwise_matrix' => $pairwiseMatrix,
             'weights' => $ahpResult['weights'],

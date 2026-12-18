@@ -208,5 +208,139 @@ class AhpService
 
         return array_slice($pairs, 0, $topK);
     }
+
+    /**
+     * Aggregate k individual AHP pairwise matrices using:
+     *  1. AIP (Aggregation of Individual Priorities — Arithmetic Mean; Forman & Peniwati, 1998)
+     *  2. AIJ (Aggregation of Individual Judgments — Geometric Mean; Aczel & Saaty, 1983)
+     * Matches Python `aggregate_group_ahp` in `lab-streamlit/engine/ahp.py` within 1e-6.
+     *
+     * @param  array<int, array<int, array<int, float|int>>>  $respondentMatrices
+     * @param  array<int, string>  $codes
+     * @return array<string, mixed>
+     */
+    public function aggregateGroup(
+        array $respondentMatrices,
+        array $codes = self::CRITERIA_CODES,
+        bool $excludeInconsistent = true
+    ): array {
+        $matrices = array_values($respondentMatrices);
+        $total = count($matrices);
+        if ($total < 1) {
+            throw new InvalidArgumentException('Minimal 1 matriks responden diperlukan untuk Group AHP.');
+        }
+
+        $indivResults = [];
+        $consistentIndices = [];
+        foreach ($matrices as $idx => $mat) {
+            $res = $this->compute($mat, $codes);
+            $indivResults[] = $res;
+            if ($res['is_consistent']) {
+                $consistentIndices[] = $idx;
+            }
+        }
+
+        $activeIndices = ($excludeInconsistent && count($consistentIndices) > 0)
+            ? $consistentIndices
+            : range(0, $total - 1);
+
+        $m = count($activeIndices);
+        $n = (int) $indivResults[0]['n'];
+
+        // 1. AIP: Arithmetic mean of individual priority vectors + population std dev
+        $aipVec = array_fill(0, $n, 0.0);
+        foreach ($activeIndices as $idx) {
+            for ($j = 0; $j < $n; $j++) {
+                $aipVec[$j] += (float) $indivResults[$idx]['weights_vec'][$j];
+            }
+        }
+        $aipSum = 0.0;
+        for ($j = 0; $j < $n; $j++) {
+            $aipVec[$j] = $aipVec[$j] / $m;
+            $aipSum += $aipVec[$j];
+        }
+        for ($j = 0; $j < $n; $j++) {
+            $aipVec[$j] = $aipSum > 0.0 ? ($aipVec[$j] / $aipSum) : (1.0 / $n);
+        }
+
+        $aipStd = array_fill(0, $n, 0.0);
+        for ($j = 0; $j < $n; $j++) {
+            $sqDiff = 0.0;
+            foreach ($activeIndices as $idx) {
+                $d = (float) $indivResults[$idx]['weights_vec'][$j] - $aipVec[$j];
+                $sqDiff += $d * $d;
+            }
+            $aipStd[$j] = sqrt($sqDiff / $m);
+        }
+
+        $crList = array_map(fn (int $idx) => (float) $indivResults[$idx]['cr'], $activeIndices);
+        $meanIndivCr = array_sum($crList) / $m;
+        $maxIndivCr = max($crList);
+
+        // 2. AIJ: Element-wise Geometric Mean of pairwise matrices
+        $aijMatrix = [];
+        for ($i = 0; $i < $n; $i++) {
+            $aijMatrix[$i] = array_fill(0, $n, 1.0);
+            for ($j = 0; $j < $n; $j++) {
+                if ($i === $j) {
+                    $aijMatrix[$i][$j] = 1.0;
+                    continue;
+                }
+                $logSum = 0.0;
+                foreach ($activeIndices as $idx) {
+                    $val = (float) $matrices[$idx][$i][$j];
+                    $logSum += log(max($val, 1e-12));
+                }
+                $aijMatrix[$i][$j] = exp($logSum / $m);
+            }
+        }
+
+        $aijRes = $this->compute($aijMatrix, $codes);
+
+        $aipAssoc = [];
+        $aipStdAssoc = [];
+        $maxDiff = 0.0;
+        for ($j = 0; $j < $n; $j++) {
+            $code = $codes[$j] ?? ('C' . ($j + 1));
+            $aipAssoc[$code] = $aipVec[$j];
+            $aipStdAssoc[$code] = $aipStd[$j];
+            $diff = abs($aipVec[$j] - (float) $aijRes['weights_vec'][$j]);
+            if ($diff > $maxDiff) {
+                $maxDiff = $diff;
+            }
+        }
+
+        return [
+            'n' => $n,
+            'total_respondents' => $total,
+            'used_respondents' => $m,
+            'consistent_count' => count($consistentIndices),
+            'inconsistent_count' => $total - count($consistentIndices),
+            'all_consistent' => count($consistentIndices) === $total,
+            'active_indices' => $activeIndices,
+            'individual_results' => $indivResults,
+            'aip' => [
+                'weights_vec' => $aipVec,
+                'weights' => $aipAssoc,
+                'std_dev_vec' => $aipStd,
+                'std_dev' => $aipStdAssoc,
+                'mean_individual_cr' => $meanIndivCr,
+                'max_individual_cr' => $maxIndivCr,
+                'is_consistent' => count($consistentIndices) > 0,
+            ],
+            'aij' => [
+                'pairwise_matrix' => $aijMatrix,
+                'weights_vec' => $aijRes['weights_vec'],
+                'weights' => $aijRes['weights'],
+                'lambda_max' => $aijRes['lambda_max'],
+                'ci' => $aijRes['ci'],
+                'ri' => $aijRes['ri'],
+                'cr' => $aijRes['cr'],
+                'is_consistent' => $aijRes['is_consistent'],
+                'ahp_result' => $aijRes,
+            ],
+            'max_abs_diff_aip_vs_aij' => $maxDiff,
+        ];
+    }
 }
 

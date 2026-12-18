@@ -15,7 +15,14 @@ import pandas as pd
 LAB_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(LAB_DIR))
 
-from engine import CRITERIA, compare_methods, compute_ahp, compute_topsis, run_sensitivity_analysis
+from engine import (
+    CRITERIA,
+    aggregate_group_ahp,
+    compare_methods,
+    compute_ahp,
+    compute_topsis,
+    run_sensitivity_analysis,
+)
 
 DATA_CLEAN = LAB_DIR.parent / "data" / "clean"
 
@@ -65,7 +72,31 @@ def main() -> None:
     print(f"  Full catalog Top-1 (student): #{int(top1['id'])} {top1['brand']} (C_i={top1['topsis_score']:.6f})")
     print(f"  Spearman TOPSIS vs SAW = {comp['spearman_topsis_saw']:.4f} | TOPSIS vs WP = {comp['spearman_topsis_wp']:.4f}")
     print(f"  Sensitivity scenarios tested: {len(sens)} | Top-1 stability: {int(sens['top1_unchanged'].sum())}/{len(sens)}")
-    print("\nALL FASE 5 CONTRACT TESTS PASSED SUCCESSFULLY!")
+
+    print("\n=== [4/4] Verifying Group AHP (AIP & AIJ) Engine ===")
+    base_agg = aggregate_group_ahp([presets[0]["pairwise_matrix"], presets[3]["pairwise_matrix"]])
+    assert base_agg["total_respondents"] == 2 and base_agg["all_consistent"] is True
+    assert abs(float(np.sum(base_agg["aip"]["weights"])) - 1.0) < 1e-6
+    assert abs(float(np.sum(base_agg["aij"]["weights"])) - 1.0) < 1e-6
+
+    grp_path = DATA_CLEAN / "group_ahp_respondents.json"
+    if grp_path.exists():
+        grp_data = json.loads(grp_path.read_text(encoding="utf-8"))
+        for slug, pblock in grp_data["personas"].items():
+            mats = [r["pairwise_matrix"] for r in pblock["respondents"]]
+            agg = aggregate_group_ahp(mats)
+            assert agg["total_respondents"] == pblock["respondent_count"] and agg["all_consistent"] is True
+            exp_aip = np.array([pblock["aip"]["weights"][c["code"]] for c in CRITERIA], dtype=np.float64)
+            exp_aij = np.array([pblock["aij"]["weights"][c["code"]] for c in CRITERIA], dtype=np.float64)
+            aip_err = float(np.max(np.abs(agg["aip"]["weights"] - exp_aip)))
+            aij_err = float(np.max(np.abs(agg["aij"]["weights"] - exp_aij)))
+            print(f"  Group [{slug:7s}]: max|dAIP|={aip_err:.2e} | max|dAIJ|={aij_err:.2e} | AIJ CR={agg['aij']['cr']:.4f}")
+            assert aip_err < 1e-6
+            assert aij_err < 1e-6
+    else:
+        print("  (Private respondent dataset not present; baseline AIP/AIJ invariants verified.)")
+
+    print("\nALL FASE 5 + FASE 9 (GROUP AHP) CONTRACT TESTS PASSED SUCCESSFULLY!")
 
 
 if __name__ == "__main__":

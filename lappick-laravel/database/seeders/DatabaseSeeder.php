@@ -31,6 +31,7 @@ class DatabaseSeeder extends Seeder
         $this->call([
             CriteriaSeeder::class,
             PresetProfileSeeder::class,
+            AhpRespondentSeeder::class,
             LaptopSeeder::class,
         ]);
     }

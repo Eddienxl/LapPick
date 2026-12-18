@@ -17,6 +17,7 @@ from engine import (
     CRITERIA,
     CRITERIA_CODES,
     CRITERIA_COLS,
+    aggregate_group_ahp,
     build_saaty_pairwise_from_scores,
     compare_methods,
     compute_ahp,
@@ -29,7 +30,7 @@ from i18n import inject_theme_css, t
 # PAGE CONFIG & PATHS
 # ============================================================================
 st.set_page_config(
-    page_title="LapPick Analysis Lab — AHP + TOPSIS",
+    page_title="LapPick Analysis Lab — Hybrid AHP → TOPSIS",
     page_icon="💻",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -39,6 +40,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 DATA_CLEAN_DIR = ROOT_DIR / "data" / "clean"
 CSV_PATH = DATA_CLEAN_DIR / "laptops_clean.csv"
 PRESETS_PATH = DATA_CLEAN_DIR / "preset_profiles.json"
+GROUP_AHP_PATH = DATA_CLEAN_DIR / "group_ahp_respondents.json"
 FIXTURE_PATH = DATA_CLEAN_DIR / "topsis_fixture.json"
 
 
@@ -61,6 +63,14 @@ def load_presets() -> List[Dict[str, Any]]:
 
 
 @st.cache_data(show_spinner=False)
+def load_group_respondents() -> Dict[str, Any]:
+    if not GROUP_AHP_PATH.exists():
+        return {"personas": {}}
+    with open(GROUP_AHP_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+@st.cache_data(show_spinner=False)
 def load_fixture() -> Dict[str, Any]:
     if not FIXTURE_PATH.exists():
         raise FileNotFoundError(f"File tidak ditemukan: {FIXTURE_PATH}")
@@ -78,6 +88,7 @@ def format_idr(val: float) -> str:
 def main() -> None:
     df_all = load_catalog()
     presets = load_presets()
+    group_data = load_group_respondents()
     fixture = load_fixture()
 
     # --- SIDEBAR: LANGUAGE, THEME, PROFILE & HARD FILTERS ---
@@ -108,11 +119,11 @@ def main() -> None:
 
         weight_mode = st.radio(
             t("weight_mode", lang_choice),
-            options=["preset", "saaty_scores", "custom_sliders"],
+            options=["group_ahp", "preset", "saaty_scores"],
             format_func=lambda m: {
-                "preset": t("mode_preset", lang_choice),
+                "group_ahp": "Group AHP Multi-Responden (AIP / AIJ)" if lang_choice == "id" else "Group AHP Multi-Respondent (AIP / AIJ)",
+                "preset": t("mode_preset", lang_choice) + " (v1.0)",
                 "saaty_scores": t("mode_custom_ahp", lang_choice),
-                "custom_sliders": t("mode_custom_slider", lang_choice),
             }[m],
         )
 
@@ -132,11 +143,56 @@ def main() -> None:
             "office": [6, 5, 4, 6, 2, 8, 7, 6, 2],
         }
 
-        if weight_mode == "preset":
+        group_ahp_res = None
+        persona_resp_list: List[Dict[str, Any]] = []
+        agg_method = "aip"
+        if weight_mode == "group_ahp":
+            persona_block = group_data.get("personas", {}).get(selected_slug, {})
+            persona_resp_list = persona_block.get("respondents", [])
+            agg_method = st.radio(
+                "Metode Agregasi Group AHP" if lang_choice == "id" else "Group AHP Aggregation Method",
+                options=["aip", "aij"],
+                format_func=lambda a: (
+                    "AIP — Rata-Rata Prioritas Individu (Forman & Peniwati, 1998)"
+                    if a == "aip"
+                    else "AIJ — Geometric Mean Matriks (Aczél & Saaty, 1983)"
+                ),
+            )
+            if persona_resp_list:
+                resp_matrices = [r["pairwise_matrix"] for r in persona_resp_list]
+                group_ahp_res = aggregate_group_ahp(resp_matrices)
+                if agg_method == "aip":
+                    active_weights = group_ahp_res["aip"]["weights"]
+                    aij_ahp = group_ahp_res["aij"]["ahp_result"]
+                    ahp_res = {
+                        **aij_ahp,
+                        "weights": active_weights,
+                        "weights_dict": group_ahp_res["aip"]["weights_dict"],
+                        "cr": group_ahp_res["aip"]["mean_individual_cr"],
+                        "is_consistent": group_ahp_res["aip"]["is_consistent"],
+                    }
+                    pairwise_matrix = group_ahp_res["aij"]["pairwise_matrix"]
+                    ahp_source_text = (
+                        f"Group AHP AIP ({group_ahp_res['used_respondents']} Responden {active_preset[name_key]}, Mean CR={ahp_res['cr']:.4f})"
+                    )
+                else:
+                    ahp_res = group_ahp_res["aij"]["ahp_result"]
+                    active_weights = ahp_res["weights"]
+                    pairwise_matrix = group_ahp_res["aij"]["pairwise_matrix"]
+                    ahp_source_text = (
+                        f"Group AHP AIJ GeoMean ({group_ahp_res['used_respondents']} Responden {active_preset[name_key]}, Group CR={ahp_res['cr']:.4f})"
+                    )
+            else:
+                pairwise_matrix = np.array(active_preset["pairwise_matrix"], dtype=np.float64)
+                ahp_res = compute_ahp(pairwise_matrix)
+                active_weights = ahp_res["weights"]
+                ahp_source_text = f"Preset AHP ({active_preset[name_key]}, CR={ahp_res['cr']:.4f})"
+        elif weight_mode == "preset":
             pairwise_matrix = np.array(active_preset["pairwise_matrix"], dtype=np.float64)
             ahp_res = compute_ahp(pairwise_matrix)
             active_weights = ahp_res["weights"]
-        elif weight_mode == "saaty_scores":
+            ahp_source_text = f"Preset Tunggal AHP ({active_preset[name_key]}, CR={ahp_res['cr']:.4f})"
+        else:
             st.caption(
                 "Atur tingkat kepentingan Saaty (1–9) per kriteria; matriks 9×9 resiprokal dibentuk otomatis:"
                 if lang_choice == "id"
@@ -156,29 +212,13 @@ def main() -> None:
             pairwise_matrix = build_saaty_pairwise_from_scores(user_scores)
             ahp_res = compute_ahp(pairwise_matrix)
             active_weights = ahp_res["weights"]
-        else:
-            st.caption(
-                "Geser bobot langsung (otomatis dinormalisasi menjadi ∑w = 1,000):"
-                if lang_choice == "id"
-                else "Slide weights directly (auto-normalized to ∑w = 1.000):"
-            )
-            raw_sliders = []
-            for crit in CRITERIA:
-                code = crit["code"]
-                def_w = float(active_preset["weights"][code])
-                v = st.slider(
-                    f"{code} — {crit[name_key]}",
-                    min_value=0.01,
-                    max_value=1.00,
-                    value=round(def_w, 3),
-                    step=0.01,
-                    key=f"wslider_{selected_slug}_{code}",
-                )
-                raw_sliders.append(v)
-            active_weights = np.array(raw_sliders, dtype=np.float64)
-            active_weights = active_weights / np.sum(active_weights)
-            pairwise_matrix = np.outer(active_weights, 1.0 / active_weights)
-            ahp_res = compute_ahp(pairwise_matrix)
+            ahp_source_text = f"AHP Skala Saaty 1–9 ({active_preset[name_key]}, CR={ahp_res['cr']:.4f})"
+
+        st.caption(
+            "Alur Hibrida Terkunci: seluruh bobot TOPSIS dihasilkan murni dari AHP (tidak ada input bobot manual non-AHP)."
+            if lang_choice == "id"
+            else "Locked Hybrid Pipeline: all TOPSIS weights originate strictly from AHP (no detached manual weight sliders)."
+        )
 
         # --- HARD FILTERS ---
         st.markdown("---")
@@ -245,6 +285,15 @@ def main() -> None:
     # TAB 1: CATALOG EXPLORER & INTERACTIVE EDA
     # ========================================================================
     with tab1:
+        st.info(
+            "**Peran Modul EDA (Eksplorasi Dataset — Bukan Tahap Perankingan):** "
+            "Grafik di tab ini memetakan karakteristik 949 laptop berdasarkan merek, harga, performa GPU, dan kategori produk untuk memahami struktur data. "
+            "Perankingan rekomendasi dilakukan secara terpisah dan murni oleh metode **Hibrida AHP → TOPSIS** pada **Tab 2**."
+            if lang_choice == "id"
+            else "**EDA Module Role (Dataset Profiling — Not Ranking):** "
+            "Charts in this tab explore the 949-laptop dataset across brands, prices, GPU benchmarks, and categories. "
+            "Decision ranking is performed exclusively by **Hybrid AHP → TOPSIS** in **Tab 2**."
+        )
         k1, k2, k3, k4 = st.columns(4)
         k1.metric(t("kpi_total_laptops", lang_choice), f"{len(df_all):,} unit")
         k2.metric(t("kpi_median_price", lang_choice), format_idr(float(df_all["price_idr"].median())))
@@ -293,7 +342,12 @@ def main() -> None:
             st.plotly_chart(fig_brand, use_container_width=True, theme=None)
 
         with c_right:
-            st.markdown(f"#### {t('eda_scatter_title', lang_choice)}")
+            scatter_heading = (
+                "Pemetaan Sebaran Harga vs Skor GPU per Kategori (EDA Profil Dataset)"
+                if lang_choice == "id"
+                else "Price vs GPU Benchmark by Category (EDA Dataset Profiling)"
+            )
+            st.markdown(f"#### {scatter_heading}")
             df_plot = df_all.copy()
             df_plot["price_m_idr"] = np.round(df_plot["price_idr"] / 1_000_000.0, 2)
             fig_scatter = px.scatter(
@@ -360,6 +414,74 @@ def main() -> None:
     # TAB 2: AHP WEIGHT SIMULATOR & REAL-TIME TOPSIS RANKING
     # ========================================================================
     with tab2:
+        # Hybrid Bridge Banner: Explicitly prove AHP -> TOPSIS weight transfer
+        top3_w_idx = np.argsort(active_weights)[::-1][:3]
+        top3_w_str = " · ".join(f"{CRITERIA_CODES[i]}={active_weights[i]*100:.2f}%" for i in top3_w_idx)
+        st.success(
+            f"**Jembatan Hibrida AHP → TOPSIS Aktif:** Sumber bobot = `{ahp_source_text}` | "
+            f"Top-3 Bobot AHP: `{top3_w_str}` → disuntikkan langsung ke matriks terbobot TOPSIS ($Y_{{ij}} = w_j^{{\\text{{AHP}}}} \\times r_{{ij}}$)."
+            if lang_choice == "id"
+            else f"**Active Hybrid Bridge AHP → TOPSIS:** Weight source = `{ahp_source_text}` | "
+            f"Top-3 AHP Weights: `{top3_w_str}` → injected directly into TOPSIS weighted matrix ($Y_{{ij}} = w_j^{{\\text{{AHP}}}} \\times r_{{ij}}$)."
+        )
+
+        if group_ahp_res is not None and persona_resp_list:
+            with st.expander(
+                f"Rincian Group AHP Multi-Responden ({group_ahp_res['used_respondents']} Responden · AIP vs AIJ Geometric Mean)"
+                if lang_choice == "id"
+                else f"Group AHP Multi-Respondent Breakdown ({group_ahp_res['used_respondents']} Respondents · AIP vs AIJ Geometric Mean)",
+                expanded=True,
+            ):
+                resp_rows = []
+                for r_item in persona_resp_list:
+                    row_d = {
+                        "ID": r_item["respondent_id"],
+                        "Sub-Profil": r_item["label_id"] if lang_choice == "id" else r_item.get("label_en", r_item["label_id"]),
+                        "CR": round(float(r_item["cr"]), 4),
+                        "Status": "OK (≤0.10)" if r_item["is_consistent"] else "CR>0.10",
+                    }
+                    for c_code in CRITERIA_CODES:
+                        row_d[c_code] = f"{float(r_item['weights'][c_code])*100:.1f}%"
+                    resp_rows.append(row_d)
+                st.dataframe(pd.DataFrame(resp_rows), use_container_width=True, hide_index=True)
+
+                cmp_grp_df = pd.DataFrame([
+                    {
+                        "Kriteria": f"{c['code']} ({c[name_key]})",
+                        "Metode": "AIP (Forman & Peniwati, 1998)",
+                        "Bobot (%)": round(float(group_ahp_res["aip"]["weights"][idx]) * 100.0, 2),
+                    }
+                    for idx, c in enumerate(CRITERIA)
+                ] + [
+                    {
+                        "Kriteria": f"{c['code']} ({c[name_key]})",
+                        "Metode": "AIJ GeoMean (Aczél & Saaty, 1983)",
+                        "Bobot (%)": round(float(group_ahp_res["aij"]["weights"][idx]) * 100.0, 2),
+                    }
+                    for idx, c in enumerate(CRITERIA)
+                ])
+                fig_grp = px.bar(
+                    cmp_grp_df,
+                    x="Kriteria",
+                    y="Bobot (%)",
+                    color="Metode",
+                    barmode="group",
+                    template=tokens["plotly_template"],
+                    title=(
+                        f"Komparasi Konsensus Bobot AIP vs AIJ (max |Δw| = {group_ahp_res['max_abs_diff_aip_vs_aij']*100:.2f}%)"
+                        if lang_choice == "id"
+                        else f"AIP vs AIJ Group Weight Consensus (max |Δw| = {group_ahp_res['max_abs_diff_aip_vs_aij']*100:.2f}%)"
+                    ),
+                )
+                fig_grp.update_layout(
+                    height=300,
+                    margin=dict(l=20, r=20, t=40, b=20),
+                    paper_bgcolor=tokens["bg_surface"],
+                    plot_bgcolor=tokens["bg_surface"],
+                    font=dict(color=tokens["text_primary"]),
+                )
+                st.plotly_chart(fig_grp, use_container_width=True, theme=None)
+
         st.markdown(f"#### {t('ahp_metrics_title', lang_choice)}")
         m1, m2, m3, m4 = st.columns(4)
         m1.metric("λ_max (Principal Eigenvalue)", f"{ahp_res['lambda_max']:.4f}")
@@ -572,18 +694,38 @@ def main() -> None:
             st.markdown("---")
             st.markdown(f"#### {t('sens_header', lang_choice)}")
             st.caption(t("sens_desc", lang_choice))
+            st.latex(r"w'_k = w_k (1 + \delta), \quad \delta \in \{-20\%, -10\%, +10\%, +20\%\}, \quad w'_j = \frac{w_j}{\sum_{t=1}^{9} w'_t}")
 
             sens_df = run_sensitivity_analysis(df_filtered, active_weights, criteria=CRITERIA)
             unchanged_count = int(sens_df["top1_unchanged"].sum())
             total_scen = len(sens_df)
+            stability_pct = 100.0 * unchanged_count / total_scen
+            reversal_pct = 100.0 - stability_pct
+            mean_top5_ov = float(sens_df["top5_overlap"].mean())
             mean_rho = float(sens_df["spearman_vs_base"].mean())
 
-            s1, s2 = st.columns(2)
+            s1, s2, s3, s4 = st.columns(4)
             s1.metric(
                 t("sens_stability_rate", lang_choice),
-                f"{unchanged_count} / {total_scen} ({100.0 * unchanged_count / total_scen:.1f}%)",
+                f"{unchanged_count}/{total_scen} ({stability_pct:.1f}%)",
             )
-            s2.metric(t("sens_avg_spearman", lang_choice), f"{mean_rho:.5f}")
+            s2.metric(
+                "Rank Reversal Rate (Top-1)" if lang_choice == "id" else "Top-1 Rank Reversal Rate",
+                f"{reversal_pct:.1f}%",
+            )
+            s3.metric(
+                "Rata-Rata Irisan Top-5" if lang_choice == "id" else "Mean Top-5 Overlap",
+                f"{mean_top5_ov:.2f} / 5",
+            )
+            s4.metric(t("sens_avg_spearman", lang_choice), f"{mean_rho:.5f}")
+
+            sens_csv = sens_df.to_csv(index=False).encode("utf-8")
+            st.download_button(
+                label="Unduh Tabel Uji Sensitivitas (CSV)" if lang_choice == "id" else "Download Sensitivity Table (CSV)",
+                data=sens_csv,
+                file_name=f"lappick_sensitivity_{selected_slug}_{weight_mode}.csv",
+                mime="text/csv",
+            )
 
             fig_sens = px.bar(
                 sens_df,

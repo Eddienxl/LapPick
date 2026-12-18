@@ -59,3 +59,17 @@ Makalah Kelompok SPK.docx
 Sistem Pendukung Keputusan.pdf
 start_lappick_demo.bat
 README_DEMO_UAS.md
+Soal Latihan SPK/
+
+# Local Lecturer Audio & Private Respondent / Google Form Files (Excluded from Public Repo)
+WhatsApp Audio *.mp3
+WhatsApp Audio *.ogg
+data/clean/group_ahp_respondents.csv
+data/clean/group_ahp_respondents.json
+data/clean/submit_all.py
+data/clean/responses_backup.csv
+tools/generate_group_ahp_samples.py
+tools/create_lappick_google_form.gs
+tools/convert_gform_csv.py
+tools/build_paper_figures.py
+assets/paper_figures/

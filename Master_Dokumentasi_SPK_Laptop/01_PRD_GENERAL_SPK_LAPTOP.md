@@ -248,3 +248,8 @@ Bagian ini menjadi acuan utama (*Single Source of Truth*) untuk memantau apa yan
 3. TOPSIS Laravel identik dengan Python pada `topsis_fixture.json` (10 laptop, toleransi `1e-6`).
 4. $CR > 0,10$ memunculkan peringatan *guardrail* konsistensi.
 5. Demo dari pilih profil sampai rekomendasi $< 2$ menit.
+
+---
+
+## 8. Ekstensi & Revisi Pasca-Konsultasi Dosen (Fase 9 / v2.0)
+Rencana perbaikan pasca-konsultasi dengan Ibu Dosen (revisi alur hibrida AHP $\rightarrow$ TOPSIS terkunci, penambahan modul **Group AHP Multi-Responden AIP & AIJ**, pelabelan EDA & ringkasan metrik sensitivitas, generator gambar komposit 300 DPI, serta checklist publikasi **Jurnal SINTA 3/4 Gratis**) didokumentasikan lengkap pada [`09_PRD_REVISI_FEEDBACK_DOSEN.md`](09_PRD_REVISI_FEEDBACK_DOSEN.md).

@@ -81,5 +81,72 @@ class McdmContractTest extends TestCase
             $this->assertEqualsWithDelta((float) $expectedRow['topsis_score'], (float) $actualRow['topsis_score'], 1e-6);
         }
     }
+
+    public function test_group_ahp_aip_and_aij_match_python_dataset_within_1e6(): void
+    {
+        $ahp = new AhpService();
+
+        // Always verify Group AHP AIP & AIJ invariants using public preset_profiles.json
+        $presets = json_decode((string) file_get_contents($this->dataCleanPath('preset_profiles.json')), true);
+        $this->assertIsArray($presets);
+        $baseAgg = $ahp->aggregateGroup([$presets[0]['pairwise_matrix'], $presets[3]['pairwise_matrix']]);
+        $this->assertSame(2, $baseAgg['total_respondents']);
+        $this->assertTrue($baseAgg['all_consistent']);
+        $this->assertEqualsWithDelta(1.0, array_sum($baseAgg['aip']['weights_vec']), 1e-6);
+        $this->assertEqualsWithDelta(1.0, array_sum($baseAgg['aij']['weights_vec']), 1e-6);
+        $this->assertTrue($baseAgg['aij']['is_consistent']);
+
+        // When local private respondent dataset is present, verify exact 1e-6 parity against Python
+        $path = $this->dataCleanPath('group_ahp_respondents.json');
+        if (! file_exists($path)) {
+            return;
+        }
+
+        $data = json_decode((string) file_get_contents($path), true);
+        $this->assertIsArray($data);
+        $this->assertCount(4, $data['personas']);
+
+        foreach ($data['personas'] as $slug => $persona) {
+            $matrices = array_map(fn (array $r) => $r['pairwise_matrix'], $persona['respondents']);
+            $agg = $ahp->aggregateGroup($matrices);
+
+            $expectedCount = (int) $persona['respondent_count'];
+            $this->assertSame($expectedCount, $agg['total_respondents'], "Expected {$expectedCount} respondents for {$slug}");
+            $this->assertTrue($agg['all_consistent'], "All respondents in {$slug} must be consistent");
+
+            foreach ($persona['aip']['weights'] as $code => $expectedW) {
+                $this->assertEqualsWithDelta(
+                    (float) $expectedW,
+                    (float) $agg['aip']['weights'][$code],
+                    1e-6,
+                    "AIP weight mismatch for {$slug} - {$code}"
+                );
+            }
+            $this->assertEqualsWithDelta(
+                (float) $persona['aip']['mean_individual_cr'],
+                (float) $agg['aip']['mean_individual_cr'],
+                1e-6
+            );
+
+            foreach ($persona['aij']['weights'] as $code => $expectedW) {
+                $this->assertEqualsWithDelta(
+                    (float) $expectedW,
+                    (float) $agg['aij']['weights'][$code],
+                    1e-6,
+                    "AIJ weight mismatch for {$slug} - {$code}"
+                );
+            }
+            $this->assertEqualsWithDelta(
+                (float) $persona['aij']['cr'],
+                (float) $agg['aij']['cr'],
+                1e-6
+            );
+            $this->assertEqualsWithDelta(
+                (float) $persona['max_abs_diff_aip_vs_aij'],
+                (float) $agg['max_abs_diff_aip_vs_aij'],
+                1e-6
+            );
+        }
+    }
 }
 

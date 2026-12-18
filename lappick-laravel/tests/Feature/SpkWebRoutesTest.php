@@ -49,7 +49,23 @@ class SpkWebRoutesTest extends TestCase
             ->assertStatus(200)
             ->assertSee('Guardrail');
 
-        // 5. Compare, History, Login, and Admin Panel
+        // 5. Group AHP Multi-Respondent Mode (AIP & AIJ) + Hybrid Bridge + CSV Export
+        $groupResp = $this->get('/wizard?mode=group_ahp&preset_slug=student&agg_method=aip')
+            ->assertStatus(200)
+            ->assertSee('Hybrid Bridge AHP');
+
+        if (\App\Models\AhpRespondent::query()->where('persona_slug', 'student')->exists()) {
+            $groupResp->assertSee('R02')->assertSee('27.94%')->assertSee('[ID #243]');
+            $this->get('/wizard?mode=group_ahp&preset_slug=creator&agg_method=aij')
+                ->assertStatus(200)
+                ->assertSee('R09')
+                ->assertSee('[ID #161]');
+        }
+
+        $this->get('/wizard/respondents/export?preset_slug=student')
+            ->assertStatus(200);
+
+        // 6. Compare, History, Login, and Admin Panel
         $this->get('/compare?ids=326,240,499')->assertStatus(200)->assertSee('predator helios 300');
         $this->get('/history')->assertStatus(200)->assertSee('30.3%');
         $this->get('/login')->assertStatus(200);

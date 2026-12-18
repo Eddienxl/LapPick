@@ -135,3 +135,77 @@ def build_saaty_pairwise_from_scores(importance_scores: Sequence[float]) -> np.n
                 M[j, i] = scale
     return M
 
+
+def aggregate_group_ahp(
+    respondent_matrices: Sequence[Sequence[Sequence[float]]],
+    exclude_inconsistent: bool = True,
+) -> Dict[str, Any]:
+    """
+    Aggregate k individual AHP pairwise matrices using two canonical Group AHP methods:
+      1. AIP (Aggregation of Individual Priorities — Arithmetic Mean; Forman & Peniwati, 1998)
+      2. AIJ (Aggregation of Individual Judgments — Geometric Mean; Aczel & Saaty, 1983)
+    Matches PHP `AhpService::aggregateGroup` within 1e-6.
+    """
+    if not respondent_matrices:
+        raise ValueError("Minimal 1 matriks responden diperlukan untuk Group AHP.")
+
+    matrices = [np.asarray(m, dtype=np.float64) for m in respondent_matrices]
+    n = int(matrices[0].shape[0])
+    indiv_results = [compute_ahp(m) for m in matrices]
+
+    consistent_idx = [i for i, r in enumerate(indiv_results) if r["is_consistent"]]
+    if exclude_inconsistent and consistent_idx:
+        active_idx = consistent_idx
+    else:
+        active_idx = list(range(len(matrices)))
+
+    active_matrices = [matrices[i] for i in active_idx]
+    active_results = [indiv_results[i] for i in active_idx]
+
+    # 1. AIP: Arithmetic Mean of individual priority vectors
+    w_stack = np.vstack([r["weights"] for r in active_results])
+    aip_weights = np.mean(w_stack, axis=0)
+    aip_weights = aip_weights / np.sum(aip_weights)
+    aip_std = np.std(w_stack, axis=0, ddof=0)
+
+    # 2. AIJ: Element-wise Geometric Mean of pairwise matrices
+    log_mean = np.mean([np.log(m) for m in active_matrices], axis=0)
+    aij_matrix = np.exp(log_mean)
+    np.fill_diagonal(aij_matrix, 1.0)
+    aij_res = compute_ahp(aij_matrix)
+
+    max_diff = float(np.max(np.abs(aip_weights - aij_res["weights"])))
+    codes = CRITERIA_CODES[:n]
+
+    return {
+        "n": n,
+        "total_respondents": len(matrices),
+        "used_respondents": len(active_idx),
+        "consistent_count": len(consistent_idx),
+        "inconsistent_count": len(matrices) - len(consistent_idx),
+        "all_consistent": len(consistent_idx) == len(matrices),
+        "active_indices": active_idx,
+        "individual_results": indiv_results,
+        "aip": {
+            "weights": aip_weights,
+            "weights_dict": {c: float(w) for c, w in zip(codes, aip_weights)},
+            "std_dev": aip_std,
+            "std_dev_dict": {c: float(s) for c, s in zip(codes, aip_std)},
+            "mean_individual_cr": float(np.mean([r["cr"] for r in active_results])),
+            "max_individual_cr": float(np.max([r["cr"] for r in active_results])),
+            "is_consistent": len(consistent_idx) > 0,
+        },
+        "aij": {
+            "pairwise_matrix": aij_matrix,
+            "weights": aij_res["weights"],
+            "weights_dict": aij_res["weights_dict"],
+            "lambda_max": float(aij_res["lambda_max"]),
+            "ci": float(aij_res["ci"]),
+            "ri": float(aij_res["ri"]),
+            "cr": float(aij_res["cr"]),
+            "is_consistent": bool(aij_res["is_consistent"]),
+            "ahp_result": aij_res,
+        },
+        "max_abs_diff_aip_vs_aij": max_diff,
+    }
+

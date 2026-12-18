@@ -9,6 +9,11 @@ Route::get('/catalog', [SpkController::class, 'catalog'])->name('catalog');
 Route::get('/catalog/{laptop}', [SpkController::class, 'showLaptop'])->name('laptop.show');
 
 Route::match(['get', 'post'], '/wizard', [SpkController::class, 'wizard'])->name('wizard');
+Route::post('/wizard/respondents', [SpkController::class, 'storeRespondent'])->name('wizard.respondents.store');
+Route::delete('/wizard/respondents/{respondent}', [SpkController::class, 'destroyRespondent'])->name('wizard.respondents.destroy');
+Route::post('/wizard/respondents/import', [SpkController::class, 'importRespondentsCsv'])->name('wizard.respondents.import');
+Route::post('/wizard/respondents/reset', [SpkController::class, 'resetRespondents'])->name('wizard.respondents.reset');
+Route::get('/wizard/respondents/export', [SpkController::class, 'exportRespondentsCsv'])->name('wizard.respondents.export');
 
 Route::get('/compare', [SpkController::class, 'compare'])->name('compare');
 Route::post('/compare/toggle', [SpkController::class, 'toggleCompare'])->name('compare.toggle');
